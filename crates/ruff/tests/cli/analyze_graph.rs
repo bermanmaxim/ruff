@@ -150,6 +150,93 @@ fn type_checking_imports_from_config() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An import doesn't resolve to a package of the same name elsewhere in the repository.
+#[test]
+fn no_cross_package_resolution() -> anyhow::Result<()> {
+    let test = AnalyzeTest::with_files([
+        ("ruff/__init__.py", ""),
+        ("ruff/main.py", "import foo"),
+        ("other/tools/foo/__init__.py", ""),
+    ])?;
+
+    assert_cmd_snapshot!(test.command(), @r#"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    {
+      "other/tools/foo/__init__.py": [],
+      "ruff/__init__.py": [],
+      "ruff/main.py": []
+    }
+
+    ----- stderr -----
+    "#);
+
+    Ok(())
+}
+
+/// Each file resolves imports against the `src` of its own configuration.
+#[test]
+fn nested_config_src() -> anyhow::Result<()> {
+    let test = AnalyzeTest::with_files([
+        ("app/ruff.toml", r#"src = ["src"]"#),
+        ("app/src/app/__init__.py", ""),
+        ("app/src/app/main.py", "import utils"),
+        ("app/src/utils/__init__.py", ""),
+        ("lib/ruff.toml", r#"src = ["src"]"#),
+        ("lib/src/lib/__init__.py", "import utils"),
+        ("lib/src/utils/__init__.py", ""),
+    ])?;
+
+    assert_cmd_snapshot!(test.command(), @r#"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    {
+      "app/src/app/__init__.py": [],
+      "app/src/app/main.py": [
+        "app/src/utils/__init__.py"
+      ],
+      "app/src/utils/__init__.py": [],
+      "lib/src/lib/__init__.py": [
+        "lib/src/utils/__init__.py"
+      ],
+      "lib/src/utils/__init__.py": []
+    }
+
+    ----- stderr -----
+    "#);
+
+    Ok(())
+}
+
+/// A relative import resolves from a directory without an `__init__.py` inside a package.
+#[test]
+fn relative_import_in_namespace_directory() -> anyhow::Result<()> {
+    let test = AnalyzeTest::with_files([
+        ("ruff/__init__.py", ""),
+        ("ruff/a.py", ""),
+        ("ruff/sub/b.py", "from .. import a"),
+    ])?;
+
+    assert_cmd_snapshot!(test.command(), @r#"
+    success: true
+    exit_code: 0
+    ----- stdout -----
+    {
+      "ruff/__init__.py": [],
+      "ruff/a.py": [],
+      "ruff/sub/b.py": [
+        "ruff/a.py"
+      ]
+    }
+
+    ----- stderr -----
+    "#);
+
+    Ok(())
+}
+
 struct AnalyzeTest {
     cli_test: CliTest,
 }

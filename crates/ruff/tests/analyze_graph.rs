@@ -851,6 +851,9 @@ fn venv() -> Result<()> {
 
         [tool.uv.sources]
         bird-feeder = { workspace = true }
+
+        [tool.ruff]
+        src = ["src"]
     "#})?;
     albatross
         .child("src")

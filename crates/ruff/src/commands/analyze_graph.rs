@@ -2,19 +2,18 @@ use crate::args::{AnalyzeGraphArgs, ConfigArguments};
 use crate::resolve::resolve;
 use crate::{ExitStatus, resolve_default_files};
 use anyhow::Result;
-use indexmap::IndexSet;
 use log::{debug, warn};
 use path_absolutize::CWD;
 use ruff_db::system::{OsSystem, SystemPath, SystemPathBuf};
 use ruff_graph::{
     Direction, ImportMap, ModuleDb, ModuleImports, ResolverEnvironment, resolve_search_paths,
 };
-use ruff_linter::package::PackageRoot;
 use ruff_linter::source_kind::SourceKind;
 use ruff_linter::{warn_user, warn_user_once};
 use ruff_python_ast::SourceType;
 use ruff_workspace::resolver::{ResolvedFile, match_exclusion, project_files_in_path};
-use rustc_hash::{FxBuildHasher, FxHashMap};
+use rustc_hash::FxHashMap;
+use std::collections::hash_map::Entry;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -53,60 +52,27 @@ pub(crate) fn analyze_graph(
         return Ok(ExitStatus::Success);
     }
 
-    // Resolve all package roots.
-    let package_roots = resolver
-        .package_roots(
-            &paths
-                .iter()
-                .flatten()
-                .map(ResolvedFile::path)
-                .collect::<Vec<_>>(),
-        )
-        .into_iter()
-        .map(|(path, package)| {
-            (
-                path.to_path_buf(),
-                package.map(PackageRoot::path).map(Path::to_path_buf),
-            )
-        })
-        .collect::<FxHashMap<_, _>>();
-
-    // Create a database from the source roots, combining configured `src` paths with detected
-    // package roots. Configured paths are added first so they take precedence, and duplicates
-    // are removed.
-    let mut src_roots: IndexSet<SystemPathBuf, FxBuildHasher> = IndexSet::default();
-
-    // Add configured `src` paths first (for precedence), filtering to only include existing
-    // directories.
-    src_roots.extend(
-        root_project
-            .project
-            .settings
-            .linter
-            .src
-            .iter()
-            .filter(|path| path.is_dir())
-            .filter_map(|path| SystemPathBuf::from_path_buf(path.clone()).ok()),
-    );
-
-    // Add detected package roots.
-    src_roots.extend(
-        package_roots
-            .values()
-            .filter_map(|package| package.as_deref())
-            .filter_map(|path| path.parent())
-            .filter_map(|path| SystemPathBuf::from_path_buf(path.to_path_buf()).ok()),
-    );
-
+    // Resolve the search paths for each project from its `src` setting, so that a file's imports
+    // resolve within its own project.
     let system = OsSystem::default();
-    let search_paths = resolve_search_paths(
-        &system,
-        src_roots.into_iter().collect(),
-        args.python
-            .and_then(|python| SystemPathBuf::from_path_buf(python).ok()),
-    )?;
-    let db = ModuleDb::new(system);
-    search_paths.try_register_static_roots(&db);
+    let db = ModuleDb::new(system.clone());
+    let venv_path = args
+        .python
+        .and_then(|python| SystemPathBuf::from_path_buf(python).ok());
+    let mut search_paths_by_src = FxHashMap::default();
+    for settings in resolver.settings() {
+        if let Entry::Vacant(entry) = search_paths_by_src.entry(settings.linter.src.clone()) {
+            let src_roots = entry
+                .key()
+                .iter()
+                .filter(|path| path.is_dir())
+                .filter_map(|path| SystemPathBuf::from_path_buf(path.clone()).ok())
+                .collect();
+            let search_paths = resolve_search_paths(&system, src_roots, venv_path.clone())?;
+            search_paths.try_register_static_roots(&db);
+            entry.insert(search_paths);
+        }
+    }
 
     let imports = {
         // Create a cache for resolved globs.
@@ -116,7 +82,7 @@ pub(crate) fn analyze_graph(
         let result = Arc::new(Mutex::new(Vec::new()));
         let inner_result = Arc::clone(&result);
         let db = db.clone();
-        let search_paths = &search_paths;
+        let search_paths_by_src = &search_paths_by_src;
 
         rayon::scope(move |scope| {
             for resolved_file in paths {
@@ -125,10 +91,6 @@ pub(crate) fn analyze_graph(
                 };
 
                 let path = resolved_file.path();
-                let package = path
-                    .parent()
-                    .and_then(|parent| package_roots.get(parent))
-                    .and_then(Clone::clone);
 
                 // Resolve the per-file settings.
                 let settings = resolver.resolve(path);
@@ -137,6 +99,7 @@ pub(crate) fn analyze_graph(
                 let type_checking_imports = settings.analyze.type_checking_imports;
                 let python_version = settings.analyze.target_version;
                 let source_type = settings.analyze.extension.get_source_type(path);
+                let search_paths = &search_paths_by_src[settings.linter.src.as_slice()];
 
                 // Skip excluded files.
                 if (settings.file_resolver.force_exclude || !resolved_file.is_root())
@@ -150,10 +113,6 @@ pub(crate) fn analyze_graph(
                 }
 
                 // Convert to system paths.
-                let Ok(package) = package.map(SystemPathBuf::from_path_buf).transpose() else {
-                    warn!("Failed to convert package to system path");
-                    continue;
-                };
                 let Ok(path) = SystemPathBuf::from_path_buf(resolved_file.into_path()) else {
                     warn!("Failed to convert path to system path");
                     continue;
@@ -185,7 +144,6 @@ pub(crate) fn analyze_graph(
                         environment,
                         &source_kind,
                         &path,
-                        package.as_deref(),
                         string_imports,
                         type_checking_imports,
                     )
