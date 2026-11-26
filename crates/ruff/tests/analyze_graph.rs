@@ -1134,6 +1134,59 @@ fn src_glob_expansion() -> Result<()> {
     Ok(())
 }
 
+/// When several detected roots provide `utils`, the first root in sorted order wins.
+#[test]
+fn colliding_module_in_detected_roots() -> Result<()> {
+    let tempdir = TempDir::new()?;
+    let root = ChildPath::new(tempdir.path());
+
+    for service in [
+        "service_a",
+        "service_b",
+        "service_c",
+        "service_d",
+        "service_e",
+    ] {
+        root.child(service)
+            .child("utils")
+            .child("__init__.py")
+            .write_str("")?;
+    }
+    root.child("service_c")
+        .child("app")
+        .child("__init__.py")
+        .write_str("")?;
+    root.child("service_c")
+        .child("app")
+        .child("main.py")
+        .write_str("import utils")?;
+
+    insta::with_settings!({
+        filters => INSTA_FILTERS.to_vec(),
+    }, {
+        assert_cmd_snapshot!(command().current_dir(&root), @r#"
+        success: true
+        exit_code: 0
+        ----- stdout -----
+        {
+          "service_a/utils/__init__.py": [],
+          "service_b/utils/__init__.py": [],
+          "service_c/app/__init__.py": [],
+          "service_c/app/main.py": [
+            "service_a/utils/__init__.py"
+          ],
+          "service_c/utils/__init__.py": [],
+          "service_d/utils/__init__.py": [],
+          "service_e/utils/__init__.py": []
+        }
+
+        ----- stderr -----
+        "#);
+    });
+
+    Ok(())
+}
+
 #[test]
 fn notebook_with_magic() -> Result<()> {
     let tempdir = TempDir::new()?;

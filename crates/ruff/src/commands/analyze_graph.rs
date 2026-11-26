@@ -89,14 +89,15 @@ pub(crate) fn analyze_graph(
             .filter_map(|path| SystemPathBuf::from_path_buf(path.clone()).ok()),
     );
 
-    // Add detected package roots.
-    src_roots.extend(
-        package_roots
-            .values()
-            .filter_map(|package| package.as_deref())
-            .filter_map(|path| path.parent())
-            .filter_map(|path| SystemPathBuf::from_path_buf(path.to_path_buf()).ok()),
-    );
+    // Add detected package roots, sorted so that their order does not depend on absolute paths.
+    let mut detected_roots: Vec<SystemPathBuf> = package_roots
+        .values()
+        .filter_map(|package| package.as_deref())
+        .filter_map(|path| path.parent())
+        .filter_map(|path| SystemPathBuf::from_path_buf(path.to_path_buf()).ok())
+        .collect();
+    detected_roots.sort_unstable();
+    src_roots.extend(detected_roots);
 
     let system = OsSystem::default();
     let search_paths = resolve_search_paths(
